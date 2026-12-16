@@ -11,34 +11,28 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.2'
-      - name: Vet
-        run: go vet ./...
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: go test -v -count=1 ./...
+        run: cargo test --locked
       - name: Build Windows binary
+        shell: pwsh
         env:
-          CGO_ENABLED: '0'
-          GOOS: windows
-          GOARCH: amd64
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          New-Item -ItemType Directory -Force -Path .tmp | Out-Null
-          go build -trimpath -ldflags "-s -w -H windowsgui" -o .tmp/GBF-Dock.exe .
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = "target/release/GBF-Dock.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $fv = (Get-Item $exe).VersionInfo.FileVersion
+          Write-Host "Built $exe FileVersion=$fv"
+          if ($fv -ne "1.2.1") { throw "Unexpected FileVersion: '$fv'" }
 
-  build-cross:
+  check-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24.2'
-      - name: Vet (linux)
-        run: go vet ./...
-      - name: Build (darwin/arm64)
-        env:
-          CGO_ENABLED: '0'
-          GOOS: darwin
-          GOARCH: arm64
-        run: go build -trimpath -o /tmp/gbf-dock-darwin .
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (linux)
+        run: cargo test --locked

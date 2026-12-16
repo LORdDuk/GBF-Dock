@@ -16,12 +16,15 @@ config.json
 proxy_backup.json
 window.json
 tray-hint-shown
+running-admin.addr
 *.log
 *.key
 *.crt
 *.pem
 
 # Temporary / build output
+target/
+.cargo/config.toml
 .tmp/
 dist/
 

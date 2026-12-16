@@ -6,8 +6,8 @@
 
 [![Release](https://img.shields.io/github/v/release/LORdDuk/GBF-Dock?style=flat-square&color=2f7cf6)](https://github.com/LORdDuk/GBF-Dock/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/LORdDuk/GBF-Dock/ci.yml?branch=main&style=flat-square)](https://github.com/LORdDuk/GBF-Dock/actions)
-[![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-4b5563?style=flat-square)](https://github.com/LORdDuk/GBF-Dock/releases)
+[![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows-4b5563?style=flat-square)](https://github.com/LORdDuk/GBF-Dock/releases)
 [![License](https://img.shields.io/github/license/LORdDuk/GBF-Dock?style=flat-square)](LICENSE)
 
 [快速安装](#-快速安装与使用) · [核心特性](#-核心特性) · [安全边界](#-安全边界) · [更新日志](CHANGELOG.md) · [English](README.en.md)
@@ -26,8 +26,8 @@
 
 ## 快速安装与使用
 
-1. **下载解压**：前往 [Releases](https://github.com/LORdDuk/GBF-Dock/releases/latest) 下载 `GBF-Dock-v1.2.0-windows-amd64.zip`，解压到任意英文或中文目录。
-2. **安装证书**：双击运行 **`GBF-Dock.exe`**，在左侧 **「网络与安全」** 页安装本机根证书，安全提示选择 **「是」**，随后**彻底关闭并重启浏览器**。
+1. **下载解压**：前往 [Releases](https://github.com/LORdDuk/GBF-Dock/releases/latest) 下载 `GBF-Dock-v1.2.1-windows-amd64.zip`，解压到任意英文或中文目录（单文件 Rust 可执行程序约 `4.5 MB`，空载私有内存低至 `~4.3 MB`，零外部运行库依赖）。
+2. **安装证书**：双击运行 **`GBF-Dock.exe`**（若默认端口 `8765` 被本机其他软件占用，会自动按 `+2` 成对顺延至 `8767/8768` 等空闲端口），在左侧 **「网络与安全」** 页安装本机根证书，安全提示选择 **「是」**，随后**彻底关闭并重启浏览器**。
 3. **开启加速（二选一互斥模式）**：
    - **方式 A · 独立浏览器模式（推荐，免接管系统代理）**：前往左侧 **「浏览器」** 页选择任意 Chromium 浏览器（Chrome / Edge / Brave / 百分浏览器）或桌面 `.lnk` 游戏快捷方式，默认 **保留原浏览器配置与登录态**，代理参数仅当次有效、关窗自动清除（不改系统代理也不动 FlClash）。切回本模式时会自动关闭系统代理接管。
    - **方式 B · 系统代理模式**：在仪表盘「接入」栏切到 **「系统代理」** 并开启系统代理开关，在「连通检测」通过后即可使用所有浏览器及 Steam 版 GBF。
@@ -62,13 +62,13 @@
 ---
 
 <details>
-<summary><b>命令行参数与从源码构建（纯 Go 标准库，零第三方依赖）</b></summary>
+<summary><b>命令行参数与从源码构建（Rust 原生编译，单文件零运行库依赖）</b></summary>
 
 ### 命令行参数
 
 ```text
 GBF-Dock.exe
-  -addr 127.0.0.1:8765           # 代理数据监听地址
+  -addr 127.0.0.1:8765           # 代理数据监听地址（未指定且端口被占时自动 +2 顺延）
   -admin-addr 127.0.0.1:8766     # 本机控制面板监听地址（默认代理端口+1，仅限本机回环）
   -dir <程序目录>                # 默认数据根目录（含 cache/）
   -ttl 24h                       # 后台 ETag / Last-Modified 复核周期
@@ -76,16 +76,12 @@ GBF-Dock.exe
   -minimized                     # 启动后静默驻留托盘，不自动弹出窗口
 ```
 
-### 从源码构建（需要 Go 1.24+）
+### 从源码构建（需要 Rust stable 工具链）
 
 ```powershell
-go vet ./...
-go test -v -count=1 ./...
-
-$env:CGO_ENABLED = "0"
-$env:GOOS = "windows"
-$env:GOARCH = "amd64"
-go build -trimpath -ldflags "-s -w -H windowsgui" -o GBF-Dock.exe .
+cargo test --locked
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build --release --locked
 ```
 
 </details>
