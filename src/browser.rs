@@ -161,11 +161,17 @@ pub fn extract_user_data_dir_from_args(raw_args: &str) -> String {
     String::new()
 }
 
+fn path_basename_lower(p: &str) -> String {
+    p.trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
 pub fn is_unsupported_browser_exe(exe_path: &str) -> Option<String> {
-    let base = Path::new(exe_path)
-        .file_name()
-        .map(|s| s.to_string_lossy().trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let base = path_basename_lower(exe_path);
     match base.as_str() {
         "firefox.exe" | "firefox" | "librewolf.exe" | "waterfox.exe" | "zen.exe" | "floorp.exe" => {
             Some(format!(
@@ -191,10 +197,7 @@ pub fn friendly_browser_label(source_path: &str, target_exe: &str) -> String {
         }
     }
     let low_path = target_exe.to_ascii_lowercase();
-    let base = Path::new(target_exe)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    let base = path_basename_lower(target_exe);
     if low_path.contains("centbrowser") {
         "Cent Browser (百分浏览器)".to_string()
     } else if low_path.contains("360chrome") {
