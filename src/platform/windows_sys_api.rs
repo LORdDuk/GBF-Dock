@@ -868,7 +868,21 @@ pub fn enable_system_proxy(
     pac_url: &str,
     backup_path: &Path,
 ) -> Result<(), String> {
-    let (flags, server, bypass, pac) = query_full_proxy()?;
+    enable_system_proxy_with(listen_addr, pac_url, backup_path, query_full_proxy, set_full_proxy)
+}
+
+fn enable_system_proxy_with<Q, S>(
+    listen_addr: &str,
+    pac_url: &str,
+    backup_path: &Path,
+    query_fn: Q,
+    set_fn: S,
+) -> Result<(), String>
+where
+    Q: FnOnce() -> Result<(u32, String, String, String), String>,
+    S: FnOnce(u32, &str, &str, &str) -> Result<(), String>,
+{
+    let (flags, server, bypass, pac) = query_fn()?;
     if !is_proxy_server_self(&server, listen_addr) {
         let mut bk = ProxyBackup {
             flags,
@@ -880,19 +894,26 @@ pub fn enable_system_proxy(
             bk.auto_config.clear();
             bk.flags &= !PROXY_TYPE_AUTO_PROXY_URL;
         }
-        if let Some(parent) = backup_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(data) = serde_json::to_vec_pretty(&bk) {
-            let _ = fs::write(backup_path, data);
-        }
+        let data = serde_json::to_vec_pretty(&bk)
+            .map_err(|e| format!("序列化系统代理备份失败（已中止接管）：{}", e))?;
+        crate::config::atomic_write_file(backup_path, &data).map_err(|e| {
+            format!(
+                "写入系统代理备份失败（已中止接管以保护原有代理设置）：{}",
+                e
+            )
+        })?;
     }
     let new_bypass = if bypass.trim().is_empty() {
         DEFAULT_PROXY_BYPASS.to_string()
     } else {
         bypass.trim().to_string()
     };
-    set_full_proxy(PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY, listen_addr, &new_bypass, "")
+    set_fn(
+        PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+        listen_addr,
+        &new_bypass,
+        "",
+    )
 }
 
 pub fn disable_system_proxy(
@@ -926,9 +947,27 @@ fn restore_proxy_from_backup(
     backup_path: &Path,
     fallback_upstream: &str,
 ) -> Result<(), String> {
+    restore_proxy_from_backup_with(
+        listen_addr,
+        pac_url,
+        backup_path,
+        fallback_upstream,
+        set_full_proxy,
+    )
+}
+
+fn restore_proxy_from_backup_with<S>(
+    listen_addr: &str,
+    pac_url: &str,
+    backup_path: &Path,
+    fallback_upstream: &str,
+    set_fn: S,
+) -> Result<(), String>
+where
+    S: FnOnce(u32, &str, &str, &str) -> Result<(), String>,
+{
     let bk_opt = load_proxy_backup(backup_path, listen_addr);
-    let _ = fs::remove_file(backup_path);
-    if let Some(mut bk) = bk_opt {
+    let res = if let Some(mut bk) = bk_opt {
         if bk.auto_config == pac_url {
             bk.auto_config.clear();
             bk.flags &= !PROXY_TYPE_AUTO_PROXY_URL;
@@ -956,17 +995,21 @@ fn restore_proxy_from_backup(
         if bk.flags == 0 {
             bk.flags = PROXY_TYPE_DIRECT;
         }
-        return set_full_proxy(bk.flags, &bk.proxy_server, &bk.proxy_bypass, &bk.auto_config);
-    }
-    if let Some(hp) = reachable_upstream_host_port(fallback_upstream) {
-        return set_full_proxy(
+        set_fn(bk.flags, &bk.proxy_server, &bk.proxy_bypass, &bk.auto_config)
+    } else if let Some(hp) = reachable_upstream_host_port(fallback_upstream) {
+        set_fn(
             PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
             &hp,
             DEFAULT_PROXY_BYPASS,
             "",
-        );
+        )
+    } else {
+        set_fn(PROXY_TYPE_DIRECT, "", "", "")
+    };
+    if res.is_ok() {
+        let _ = fs::remove_file(backup_path);
     }
-    set_full_proxy(PROXY_TYPE_DIRECT, "", "", "")
+    res
 }
 
 fn reachable_upstream_host_port(upstream: &str) -> Option<String> {
@@ -2022,4 +2065,85 @@ pub unsafe fn set_window_pos_bounds(hwnd: HWND, wb: &WindowBounds) {
 #[allow(dead_code)]
 pub fn is_window_alive(hwnd: HWND) -> bool {
     !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_enable_system_proxy_aborts_if_backup_write_fails() {
+        let dir = std::env::temp_dir().join(format!("gbf-dock-bk-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Make backup_path a directory so atomic write/rename fails reliably
+        let bad_backup_path = dir.join("proxy_backup.json");
+        fs::create_dir_all(&bad_backup_path).unwrap();
+
+        let mut set_called = false;
+        let res = enable_system_proxy_with(
+            "127.0.0.1:8765",
+            "http://127.0.0.1:8765/proxy.pac",
+            &bad_backup_path,
+            || {
+                Ok((
+                    PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+                    "127.0.0.1:7890".to_string(),
+                    "localhost".to_string(),
+                    String::new(),
+                ))
+            },
+            |_, _, _, _| {
+                set_called = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert!(!set_called, "must never call set_fn when backup write fails");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_restore_proxy_keeps_backup_on_set_failure_and_deletes_on_success() {
+        let dir = std::env::temp_dir().join(format!("gbf-dock-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let backup_path = dir.join("proxy_backup.json");
+        let bk = ProxyBackup {
+            flags: PROXY_TYPE_DIRECT,
+            proxy_server: String::new(),
+            proxy_bypass: "localhost".to_string(),
+            auto_config: String::new(),
+        };
+        fs::write(&backup_path, serde_json::to_vec_pretty(&bk).unwrap()).unwrap();
+
+        let fail_res = restore_proxy_from_backup_with(
+            "127.0.0.1:8765",
+            "http://127.0.0.1:8765/proxy.pac",
+            &backup_path,
+            "",
+            |_, _, _, _| Err("simulated registry write failure".to_string()),
+        );
+        assert!(fail_res.is_err());
+        assert!(
+            backup_path.exists(),
+            "backup file must stay on disk when set_fn fails"
+        );
+
+        let ok_res = restore_proxy_from_backup_with(
+            "127.0.0.1:8765",
+            "http://127.0.0.1:8765/proxy.pac",
+            &backup_path,
+            "",
+            |_, _, _, _| Ok(()),
+        );
+        assert!(ok_res.is_ok());
+        assert!(
+            !backup_path.exists(),
+            "backup file must be deleted only after restore succeeds"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

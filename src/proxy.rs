@@ -36,11 +36,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::copy_bidirectional;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use url::Url;
 
 pub type RespBody = BoxBody<Bytes, io::Error>;
+const COALESCE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const CHECK_PAGE: &str = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>GBF-Dock 检测通过</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.6 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",sans-serif;background:#f3f5f9;color:#18202b}
@@ -113,7 +114,7 @@ pub struct ProxyState {
     pub admin_addr: RwLock<String>,
     pub local_handler: RwLock<Option<Arc<dyn LocalHttpDispatcher>>>,
 
-    fetching: Mutex<HashMap<PathBuf, Arc<Notify>>>,
+    fetching: Mutex<HashMap<PathBuf, watch::Receiver<bool>>>,
     inflight: Mutex<HashSet<PathBuf>>,
     seen_hosts: Mutex<HashSet<String>>,
     dead_shards: Mutex<HashMap<String, SystemTime>>,
@@ -281,6 +282,9 @@ impl ProxyState {
                     return Err("缓存目录不能设在程序配置目录内".to_string());
                 }
             }
+        }
+        if let Some(msg) = validate_custom_cache_root(&abs) {
+            return Err(msg);
         }
         fs::create_dir_all(&abs).map_err(|e| format!("无法创建缓存目录：{}", e))?;
         let probe = abs.join(format!("probe-{}", std::process::id()));
@@ -666,40 +670,44 @@ async fn serve_asset_or_forward(
 
     // Request coalescing for uncached files
     enum CoalesceRole {
-        Leader,
-        Follower(Arc<Notify>),
+        Leader(watch::Sender<bool>),
+        Follower(watch::Receiver<bool>),
     }
     let role = {
         let mut g = p.fetching.lock().expect("fetching");
-        if let Some(n) = g.get(&cache_file) {
-            CoalesceRole::Follower(Arc::clone(n))
+        if let Some(rx) = g.get(&cache_file) {
+            CoalesceRole::Follower(rx.clone())
         } else {
-            let n = Arc::new(Notify::new());
-            g.insert(cache_file.clone(), Arc::clone(&n));
-            CoalesceRole::Leader
+            let (tx, rx) = watch::channel(false);
+            g.insert(cache_file.clone(), rx);
+            CoalesceRole::Leader(tx)
         }
     };
 
-    if let CoalesceRole::Follower(notify) = role {
-        notify.notified().await;
-        p.merged.fetch_add(1, Ordering::Relaxed);
-        if let Some(resp) = try_serve_cached(&p, &req, &target, &cache_file, false).await {
-            let cl = resp
-                .headers()
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            let hdr_map = copy_http_headers_to_map(resp.headers(), &[]);
-            p.record_event(&target, &hdr_map, "merge", cl);
-            return resp;
+    let done_tx = match role {
+        CoalesceRole::Follower(mut rx) => {
+            let _ = tokio::time::timeout(COALESCE_WAIT_TIMEOUT, rx.wait_for(|&done| done)).await;
+            p.merged.fetch_add(1, Ordering::Relaxed);
+            if let Some(resp) = try_serve_cached(&p, &req, &target, &cache_file, false).await {
+                let cl = resp
+                    .headers()
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let hdr_map = copy_http_headers_to_map(resp.headers(), &[]);
+                p.record_event(&target, &hdr_map, "merge", cl);
+                return resp;
+            }
+            return forward_request(p, req, &target, true).await;
         }
-        return forward_request(p, req, &target, true).await;
-    }
+        CoalesceRole::Leader(tx) => tx,
+    };
 
     let guard = FetchingGuard {
         p: Arc::clone(&p),
         path: cache_file.clone(),
+        done_tx: Some(done_tx),
     };
     p.misses.fetch_add(1, Ordering::Relaxed);
 
@@ -762,12 +770,14 @@ async fn serve_asset_or_forward(
 struct FetchingGuard {
     p: Arc<ProxyState>,
     path: PathBuf,
+    done_tx: Option<watch::Sender<bool>>,
 }
 
 impl Drop for FetchingGuard {
     fn drop(&mut self) {
-        if let Some(n) = self.p.fetching.lock().expect("fetching").remove(&self.path) {
-            n.notify_waiters();
+        self.p.fetching.lock().expect("fetching").remove(&self.path);
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(true);
         }
     }
 }
@@ -2115,4 +2125,123 @@ fn relay_incoming_response(resp: Response<Incoming>) -> Response<RespBody> {
     let mut builder = Response::builder().status(parts.status);
     *builder.headers_mut().unwrap() = clean_hdr;
     builder.body(BodyExt::boxed(MpscStreamBody { rx })).unwrap()
+}
+
+fn validate_custom_cache_root(abs: &Path) -> Option<String> {
+    if abs.parent().is_none() {
+        return Some(
+            "缓存目录不能直接设为磁盘根目录，请新建独立子文件夹（例如 D:\\GBF-Dock-Cache）"
+                .to_string(),
+        );
+    }
+    let mut protected: Vec<PathBuf> = Vec::new();
+    for var in ["USERPROFILE", "HOME"] {
+        if let Some(v) = std::env::var_os(var) {
+            let p = PathBuf::from(v);
+            if !p.as_os_str().is_empty() {
+                for sub in [
+                    "Desktop",
+                    "Downloads",
+                    "Documents",
+                    "Pictures",
+                    "Music",
+                    "Videos",
+                ] {
+                    protected.push(p.join(sub));
+                }
+                protected.push(p);
+            }
+        }
+    }
+    for var in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(v) = std::env::var_os(var) {
+            let p = PathBuf::from(v);
+            if !p.as_os_str().is_empty() {
+                protected.push(p);
+            }
+        }
+    }
+    for blocked in protected {
+        if crate::config::canonical_path_cmp(abs, &blocked) {
+            return Some(format!(
+                "缓存目录不能直接设为系统或用户根目录（{}），请在其中新建专用子目录",
+                abs.display()
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_coalesce_watch_no_lost_wakeup_when_leader_finishes_before_wait() {
+        let dir = std::env::temp_dir().join(format!("gbf-dock-coalesce-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let logs = Arc::new(LogRing::new(false));
+        let p = ProxyState::new(
+            dir.clone(),
+            dir.join("certs"),
+            "127.0.0.1:0".to_string(),
+            Duration::from_secs(60),
+            logs,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let key = dir.join("cache").join("aa").join("aa".repeat(32));
+        let (tx, rx) = watch::channel(false);
+        p.fetching.lock().unwrap().insert(key.clone(), rx);
+        let guard = FetchingGuard {
+            p: Arc::clone(&p),
+            path: key.clone(),
+            done_tx: Some(tx),
+        };
+
+        // Follower clones receiver BEFORE leader finishes, then leader finishes BEFORE follower awaits.
+        let mut follower_rx = p.fetching.lock().unwrap().get(&key).unwrap().clone();
+        drop(guard);
+
+        tokio::time::timeout(Duration::from_millis(200), follower_rx.wait_for(|&done| done))
+            .await
+            .expect("must not lose wakeup")
+            .expect("watch channel must reflect done=true");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_set_cache_root_rejects_drive_root() {
+        let dir = std::env::temp_dir().join(format!("gbf-dock-rootguard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let logs = Arc::new(LogRing::new(false));
+        let p = ProxyState::new(
+            dir.clone(),
+            dir.join("certs"),
+            "127.0.0.1:0".to_string(),
+            Duration::from_secs(60),
+            logs,
+            Vec::new(),
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let root_path = r"C:\";
+        #[cfg(not(windows))]
+        let root_path = "/";
+        let err = p.set_cache_root(root_path).unwrap_err();
+        assert!(err.contains("根目录"), "unexpected err: {}", err);
+
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            let desktop = PathBuf::from(home).join("Desktop");
+            let err2 = p.set_cache_root(&desktop.to_string_lossy()).unwrap_err();
+            assert!(err2.contains("系统或用户根目录"), "unexpected err2: {}", err2);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

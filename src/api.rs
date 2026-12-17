@@ -223,15 +223,11 @@ impl AppState {
         format!("http://{}/proxy.pac", self.local_proxy_host_port())
     }
 
-    fn save_config_locked(&self, cfg: &AppConfig) {
-        if let Some(parent) = self.config_path.parent() {
-            if fs::create_dir_all(parent).is_err() {
-                return;
-            }
-        }
-        if let Ok(b) = serde_json::to_vec_pretty(cfg) {
-            let _ = fs::write(&self.config_path, b);
-        }
+    fn save_config_locked(&self, cfg: &AppConfig) -> Result<(), String> {
+        let b = serde_json::to_vec_pretty(cfg)
+            .map_err(|e| format!("序列化配置文件失败：{}", e))?;
+        crate::config::atomic_write_file(&self.config_path, &b)
+            .map_err(|e| format!("保存配置文件失败（{}）：{}", self.config_path.display(), e))
     }
 
     fn refresh_browser_info_locked(&self, st: &mut UpstreamRuntimeState) -> GameBrowserInfo {
@@ -354,11 +350,18 @@ impl AppState {
         }
 
         self.p.allow_lan.store(enable, Ordering::Relaxed);
-        {
+        let save_res = {
             let mut st = self.cfg_mu.lock().expect("cfg_mu");
             st.cfg.allow_lan = enable;
             let cfg_clone = st.cfg.clone();
-            self.save_config_locked(&cfg_clone);
+            self.save_config_locked(&cfg_clone)
+        };
+        if let Err(e) = save_res {
+            self.logs.log_line(&e);
+            return Err(format!(
+                "局域网共享已在本次运行中切换，但{}（重启后可能无法保留）",
+                e
+            ));
         }
 
         if enable {
@@ -528,6 +531,28 @@ impl AppState {
         st.alive_checked_at = Some(now);
     }
 
+    pub fn finish_proxy_enable(&self) -> Result<String, String> {
+        let save_res = {
+            let mut st = self.cfg_mu.lock().expect("cfg_mu");
+            st.cfg.access_mode = "system".to_string();
+            let cfg = st.cfg.clone();
+            self.save_config_locked(&cfg)
+        };
+        let up_label = self.upstream_label();
+        if let Err(e) = save_res {
+            let warn = format!(
+                "已开启系统代理接管（{}），但{}（重启后可能无法保留模式设置）",
+                self.p.addr, e
+            );
+            self.logs.log_line(&warn);
+            return Err(warn);
+        }
+        Ok(format!(
+            "已开启系统代理接管（{}）：静态资源本地缓存，游戏数据及其他软件走 {}。",
+            self.p.addr, up_label
+        ))
+    }
+
     pub fn invalidate_system(&self) {
         let mut g = self.sys_mu.lock().expect("sys_mu");
         g.at = None;
@@ -690,7 +715,9 @@ impl AppState {
                     let mut st = self.cfg_mu.lock().expect("cfg_mu");
                     self.apply_detection_locked(&mut st, det);
                     let cfg_clone = st.cfg.clone();
-                    self.save_config_locked(&cfg_clone);
+                    if let Err(e) = self.save_config_locked(&cfg_clone) {
+                        self.logs.log_line(format!("警告：{}", e));
+                    }
                 } else {
                     let up = self.p.get_upstream();
                     let alive = is_upstream_url_alive(&up, Duration::from_millis(150)).await;
@@ -719,7 +746,9 @@ impl AppState {
                 let mut st = self.cfg_mu.lock().expect("cfg_mu");
                 self.apply_detection_locked(&mut st, det);
                 let cfg_clone = st.cfg.clone();
-                self.save_config_locked(&cfg_clone);
+                if let Err(e) = self.save_config_locked(&cfg_clone) {
+                    self.logs.log_line(format!("警告：{}", e));
+                }
             }
         }
 
@@ -736,6 +765,13 @@ impl AppState {
     }
 
     pub async fn run_auto_detect_with_hint(&self, raw_hint: &str) -> String {
+        match self.run_auto_detect_with_hint_checked(raw_hint).await {
+            Ok(msg) => msg,
+            Err(e) => e,
+        }
+    }
+
+    async fn run_auto_detect_with_hint_checked(&self, raw_hint: &str) -> Result<String, String> {
         self.invalidate_system();
         let (sys, saved_pac) = self.read_sys_state_raw();
         let mut prev = { self.cfg_mu.lock().expect("cfg_mu").cfg.upstream_proxy.clone() };
@@ -759,12 +795,21 @@ impl AppState {
         )
         .await;
         let msg = format_auto_detect_message(&det);
-        let mut st = self.cfg_mu.lock().expect("cfg_mu");
-        st.cli_override = false;
-        self.apply_detection_locked(&mut st, det);
-        let cfg_clone = st.cfg.clone();
-        self.save_config_locked(&cfg_clone);
-        msg
+        let save_res = {
+            let mut st = self.cfg_mu.lock().expect("cfg_mu");
+            st.cli_override = false;
+            self.apply_detection_locked(&mut st, det);
+            let cfg_clone = st.cfg.clone();
+            self.save_config_locked(&cfg_clone)
+        };
+        if let Err(e) = save_res {
+            self.logs.log_line(&e);
+            return Err(format!(
+                "{}（注意：{}，重启后可能恢复旧配置）",
+                msg, e
+            ));
+        }
+        Ok(msg)
     }
 
     fn auto_sync_upstream(self: &Arc<Self>, sys: SysState) {
@@ -861,7 +906,9 @@ impl AppState {
                 let new_tun = det.tun.clone();
                 a.apply_detection_locked(&mut st, det);
                 let cfg_clone = st.cfg.clone();
-                a.save_config_locked(&cfg_clone);
+                if let Err(e) = a.save_config_locked(&cfg_clone) {
+                    a.logs.log_line(format!("警告：{}", e));
+                }
                 if new_proxy != prev_proxy || new_tun != prev_tun {
                     if !new_proxy.is_empty() {
                         a.logs.log_line(format!("已自动切换上游代理通道：{}（{}）", new_proxy, new_src));
@@ -902,15 +949,24 @@ impl AppState {
             "direct" => {
                 self.p.set_upstream("")?;
                 let tun = detect_tun_adapter();
-                let mut st = self.cfg_mu.lock().expect("cfg_mu");
-                st.cli_override = false;
-                st.cfg.upstream_mode = "direct".to_string();
-                st.upstream_source = "手动直连".to_string();
-                st.upstream_alive = false;
-                st.tun_adapter = tun;
-                st.alive_checked_at = Some(Instant::now());
-                let cfg = st.cfg.clone();
-                self.save_config_locked(&cfg);
+                let save_res = {
+                    let mut st = self.cfg_mu.lock().expect("cfg_mu");
+                    st.cli_override = false;
+                    st.cfg.upstream_mode = "direct".to_string();
+                    st.upstream_source = "手动直连".to_string();
+                    st.upstream_alive = false;
+                    st.tun_adapter = tun;
+                    st.alive_checked_at = Some(Instant::now());
+                    let cfg = st.cfg.clone();
+                    self.save_config_locked(&cfg)
+                };
+                if let Err(e) = save_res {
+                    self.logs.log_line(&e);
+                    return Err(format!(
+                        "上游回源已在本次运行中切换为直连，但{}（重启后将恢复旧配置）",
+                        e
+                    ));
+                }
                 Ok("已切换为直连回源模式（不再走代理节点）。".to_string())
             }
             "custom" => {
@@ -924,16 +980,25 @@ impl AppState {
                 }
                 let alive = is_upstream_url_alive(&up, Duration::from_millis(150)).await;
                 let tun = detect_tun_adapter();
-                let mut st = self.cfg_mu.lock().expect("cfg_mu");
-                st.cli_override = false;
-                st.cfg.upstream_mode = "custom".to_string();
-                st.cfg.upstream_proxy = up.clone();
-                st.upstream_source = "手动指定".to_string();
-                st.upstream_alive = alive;
-                st.tun_adapter = tun;
-                st.alive_checked_at = Some(Instant::now());
-                let cfg = st.cfg.clone();
-                self.save_config_locked(&cfg);
+                let save_res = {
+                    let mut st = self.cfg_mu.lock().expect("cfg_mu");
+                    st.cli_override = false;
+                    st.cfg.upstream_mode = "custom".to_string();
+                    st.cfg.upstream_proxy = up.clone();
+                    st.upstream_source = "手动指定".to_string();
+                    st.upstream_alive = alive;
+                    st.tun_adapter = tun;
+                    st.alive_checked_at = Some(Instant::now());
+                    let cfg = st.cfg.clone();
+                    self.save_config_locked(&cfg)
+                };
+                if let Err(e) = save_res {
+                    self.logs.log_line(&e);
+                    return Err(format!(
+                        "上游回源已在本次运行中切换为 {}，但{}（重启后将恢复旧配置）",
+                        up, e
+                    ));
+                }
                 if !alive {
                     Ok(format!(
                         "已设定上游代理节点：{}（注意：该端口当前未响应，请确认代理软件已启动）",
@@ -943,7 +1008,7 @@ impl AppState {
                     Ok(format!("已设定上游代理节点：{}", up))
                 }
             }
-            "auto" => Ok(self.run_auto_detect_with_hint(raw_proxy).await),
+            "auto" => self.run_auto_detect_with_hint_checked(raw_proxy).await,
             other => Err(format!("未知上游模式：{}", other)),
         }
     }
@@ -973,16 +1038,23 @@ impl AppState {
 
         let trimmed = path_to_use.trim();
         if trimmed.is_empty() {
-            let info = {
+            let (info, save_res) = {
                 let mut st = self.cfg_mu.lock().expect("cfg_mu");
                 st.cfg.game_browser_path.clear();
                 st.cfg.game_browser_label.clear();
                 st.cfg.game_browser_profile_mode = next_mode.clone();
                 let info = self.refresh_browser_info_locked(&mut st);
                 let cfg = st.cfg.clone();
-                self.save_config_locked(&cfg);
-                info
+                let save_res = self.save_config_locked(&cfg);
+                (info, save_res)
             };
+            if let Err(e) = save_res {
+                self.logs.log_line(&e);
+                return Err((
+                    info,
+                    format!("本次运行已更新浏览器选择，但{}（重启后将恢复旧配置）", e),
+                ));
+            }
             let msg = if keep_path {
                 let mode_txt = if next_mode == BROWSER_PROFILE_MODE_ISOLATED {
                     "独立空白配置（可与主浏览器双开）"
@@ -1021,7 +1093,7 @@ impl AppState {
             disabled_proxy = true;
         }
 
-        {
+        let save_res = {
             let mut st = self.cfg_mu.lock().expect("cfg_mu");
             st.cfg.game_browser_path = info.path.clone();
             st.cfg.game_browser_label = info.label.clone();
@@ -1029,7 +1101,14 @@ impl AppState {
             st.cfg.access_mode = "isolated".to_string();
             st.browser_info = info.clone();
             let cfg = st.cfg.clone();
-            self.save_config_locked(&cfg);
+            self.save_config_locked(&cfg)
+        };
+        if let Err(e) = save_res {
+            self.logs.log_line(&e);
+            return Err((
+                info,
+                format!("本次运行已更新浏览器选择，但{}（重启后将恢复旧配置）", e),
+            ));
         }
 
         let mut mode_desc = "保留原浏览器配置与登录态，关闭浏览器后自动清除加速参数".to_string();
@@ -1483,17 +1562,10 @@ impl AppState {
                     let _ = self.run_auto_detect_with_hint("").await;
                 }
                 match enable_system_proxy(&self.p.addr, &self.pac_url, &self.backup_path) {
-                    Ok(()) => {
-                        let mut st = self.cfg_mu.lock().expect("cfg_mu");
-                        st.cfg.access_mode = "system".to_string();
-                        let cfg = st.cfg.clone();
-                        self.save_config_locked(&cfg);
-                        msg = format!(
-                            "已开启系统代理接管（{}）：静态资源本地缓存，游戏数据及其他软件走 {}。",
-                            self.p.addr,
-                            self.upstream_label()
-                        );
-                    }
+                    Ok(()) => match self.finish_proxy_enable() {
+                        Ok(m) => msg = m,
+                        Err(e) => err = Some(e),
+                    },
                     Err(e) => err = Some(e),
                 }
             }
@@ -1532,13 +1604,20 @@ impl AppState {
                         return json_error(&e);
                     }
                 }
-                {
+                let save_res = {
                     let mut st = self.cfg_mu.lock().expect("cfg_mu");
                     st.cfg.access_mode = target_mode.to_string();
                     let cfg = st.cfg.clone();
-                    self.save_config_locked(&cfg);
-                }
+                    self.save_config_locked(&cfg)
+                };
                 self.invalidate_system();
+                if let Err(e) = save_res {
+                    self.logs.log_line(&e);
+                    return json_error(&format!(
+                        "本次运行已切换模式，但{}（重启后将恢复旧配置）",
+                        e
+                    ));
+                }
                 let out_msg = if target_mode == "isolated" {
                     if was_proxy_on {
                         "已切换为独立浏览器模式（已自动关闭系统代理接管）。"
@@ -1917,9 +1996,10 @@ impl AppState {
                 let Ok(b) = serde_json::from_slice::<ReqBody>(body) else {
                     return json_error("参数格式错误");
                 };
+                let prev_cache_dir = { self.cfg_mu.lock().expect("cfg_mu").cfg.cache_dir.clone() };
                 match self.p.set_cache_root(&b.path) {
                     Ok(applied) => {
-                        {
+                        let save_res = {
                             let mut st = self.cfg_mu.lock().expect("cfg_mu");
                             st.cfg.cache_dir = if b.path.trim().is_empty() {
                                 String::new()
@@ -1927,7 +2007,18 @@ impl AppState {
                                 applied.clone()
                             };
                             let cfg = st.cfg.clone();
-                            self.save_config_locked(&cfg);
+                            self.save_config_locked(&cfg)
+                        };
+                        if let Err(e) = save_res {
+                            {
+                                let mut st = self.cfg_mu.lock().expect("cfg_mu");
+                                st.cfg.cache_dir = prev_cache_dir.clone();
+                            }
+                            let _ = self.p.set_cache_root(&prev_cache_dir);
+                            self.invalidate_system();
+                            let err_msg = format!("缓存目录配置保存失败，已恢复原目录：{}", e);
+                            self.logs.log_line(&err_msg);
+                            return json_error(&err_msg);
                         }
                         let out_msg = if b.path.trim().is_empty() {
                             format!("已恢复默认缓存目录：{}", applied)

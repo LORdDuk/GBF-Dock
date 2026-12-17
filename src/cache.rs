@@ -1,8 +1,8 @@
 use crate::config::{normalize_cdn_shard_url, replace_version_segment};
 use crate::meta_index::{
     atomic_write_meta_index, decode_meta_index_bytes, encode_meta_index_bytes,
-    is_internal_cache_file, rel_slash_from_cache_root, META_INDEX_DIRTY_THRESHOLD,
-    META_INDEX_FILE_NAME, META_INDEX_SAVE_MIN_INTERVAL,
+    rel_slash_from_cache_root, META_INDEX_DIRTY_THRESHOLD, META_INDEX_FILE_NAME,
+    META_INDEX_SAVE_MIN_INTERVAL,
 };
 use crate::ram_cache::SlruCache;
 use bytes::Bytes;
@@ -398,6 +398,63 @@ pub fn validate_asset_bytes(
     Ok(())
 }
 
+pub fn is_hex_shard_dir(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_cache_entry_filename(shard: &str, name: &str) -> bool {
+    is_hex_shard_dir(shard)
+        && name.len() == 64
+        && name.starts_with(shard)
+        && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_owned_temp_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("tmp-") else {
+        return false;
+    };
+    let rest = rest.strip_prefix("imp-").unwrap_or(rest);
+    let Some((a, b)) = rest.split_once('-') else {
+        return false;
+    };
+    !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn walk_owned_cache_entries<F: FnMut(PathBuf, fs::Metadata, bool)>(root: &Path, mut cb: F) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    for shard_ent in rd.flatten() {
+        if !shard_ent.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let shard_name = shard_ent.file_name().to_string_lossy().into_owned();
+        if !is_hex_shard_dir(&shard_name) {
+            continue;
+        }
+        let Ok(shard_rd) = fs::read_dir(shard_ent.path()) else {
+            continue;
+        };
+        for ent in shard_rd.flatten() {
+            if !ent.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Ok(md) = ent.metadata() else {
+                continue;
+            };
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if is_cache_entry_filename(&shard_name, &fname) {
+                cb(ent.path(), md, false);
+            } else if is_owned_temp_filename(&fname) {
+                cb(ent.path(), md, true);
+            }
+        }
+    }
+}
+
 pub fn cache_path(cache_root: &Path, target: &str) -> PathBuf {
     let norm = normalize_cdn_shard_url(target);
     let key = norm.split_once('?').map(|(a, _)| a).unwrap_or(&norm);
@@ -564,57 +621,40 @@ impl CacheStore {
         let mut size = 0i64;
         let mut added = 0i64;
         if root.exists() {
-            let mut stack = vec![root.clone()];
-            while let Some(dir) = stack.pop() {
-                let Ok(rd) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                        stack.push(p);
-                        continue;
-                    }
-                    let Ok(md) = ent.metadata() else {
-                        continue;
-                    };
-                    let name = ent.file_name().to_string_lossy().into_owned();
-                    if is_internal_cache_file(&name) {
-                        if name.starts_with("tmp-")
-                            && md
-                                .modified()
-                                .ok()
-                                .and_then(|m| m.elapsed().ok())
-                                .is_some_and(|e| e > Duration::from_secs(3600))
-                        {
-                            let _ = fs::remove_file(&p);
-                        }
-                        continue;
-                    }
-                    files += 1;
-                    size += md.len() as i64;
-                    if self.meta_idx.read().expect("meta_idx").contains_key(&p) {
-                        continue;
-                    }
-                    if let Some((meta, hdr_len, body_size, _, _, mod_time)) =
-                        read_file_line_and_head(&p)
+            walk_owned_cache_entries(&root, |p, md, is_temp| {
+                if is_temp {
+                    if md
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|e| e > Duration::from_secs(3600))
                     {
-                        self.meta_idx.write().expect("meta_idx").insert(
-                            p,
-                            CachedMeta {
-                                url: meta.url,
-                                header: meta.header,
-                                header_len: hdr_len as i64,
-                                body_size,
-                                mod_time,
-                                last_access: mod_time,
-                                loose_query: meta.loose_query,
-                            },
-                        );
-                        added += 1;
+                        let _ = fs::remove_file(&p);
                     }
+                    return;
                 }
-            }
+                files += 1;
+                size += md.len() as i64;
+                if self.meta_idx.read().expect("meta_idx").contains_key(&p) {
+                    return;
+                }
+                if let Some((meta, hdr_len, body_size, _, _, mod_time)) = read_file_line_and_head(&p)
+                {
+                    self.meta_idx.write().expect("meta_idx").insert(
+                        p,
+                        CachedMeta {
+                            url: meta.url,
+                            header: meta.header,
+                            header_len: hdr_len as i64,
+                            body_size,
+                            mod_time,
+                            last_access: mod_time,
+                            loose_query: meta.loose_query,
+                        },
+                    );
+                    added += 1;
+                }
+            });
         }
         self.cached_files.store(files, Ordering::Relaxed);
         self.cached_bytes.store(size, Ordering::Relaxed);
@@ -699,37 +739,21 @@ impl CacheStore {
         let mut files = 0i64;
         let mut size = 0i64;
         if root.exists() {
-            let mut stack = vec![root];
-            while let Some(dir) = stack.pop() {
-                let Ok(rd) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                        stack.push(p);
-                        continue;
+            walk_owned_cache_entries(&root, |p, md, is_temp| {
+                if is_temp {
+                    if md
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|e| e > Duration::from_secs(3600))
+                    {
+                        let _ = fs::remove_file(&p);
                     }
-                    let Ok(md) = ent.metadata() else {
-                        continue;
-                    };
-                    let name = ent.file_name().to_string_lossy().into_owned();
-                    if is_internal_cache_file(&name) {
-                        if name.starts_with("tmp-")
-                            && md
-                                .modified()
-                                .ok()
-                                .and_then(|m| m.elapsed().ok())
-                                .is_some_and(|e| e > Duration::from_secs(3600))
-                        {
-                            let _ = fs::remove_file(&p);
-                        }
-                        continue;
-                    }
-                    files += 1;
-                    size += md.len() as i64;
+                    return;
                 }
-            }
+                files += 1;
+                size += md.len() as i64;
+            });
         }
         self.cached_files.store(files, Ordering::Relaxed);
         self.cached_bytes.store(size, Ordering::Relaxed);
@@ -741,7 +765,55 @@ impl CacheStore {
         let _g = self.usage_mu.lock().expect("usage_mu");
         let root = self.get_cache_root();
         if root.exists() {
-            if let Err(e) = fs::remove_dir_all(&root) {
+            let mut first_err: Option<std::io::Error> = None;
+            let mut record_err = |e: std::io::Error| {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            };
+            match fs::read_dir(&root) {
+                Ok(rd) => {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let Ok(ft) = ent.file_type() else {
+                            continue;
+                        };
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        if ft.is_file() {
+                            if name == META_INDEX_FILE_NAME || name.starts_with(".meta_index.") {
+                                if let Err(e) = fs::remove_file(&p) {
+                                    record_err(e);
+                                }
+                            }
+                            continue;
+                        }
+                        if ft.is_dir() && is_hex_shard_dir(&name) {
+                            if let Ok(shard_rd) = fs::read_dir(&p) {
+                                for sub in shard_rd.flatten() {
+                                    if !sub.file_type().is_ok_and(|t| t.is_file()) {
+                                        continue;
+                                    }
+                                    let fname = sub.file_name().to_string_lossy().into_owned();
+                                    if is_cache_entry_filename(&name, &fname)
+                                        || is_owned_temp_filename(&fname)
+                                    {
+                                        if let Err(e) = fs::remove_file(sub.path()) {
+                                            record_err(e);
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = fs::remove_dir(&p);
+                        }
+                    }
+                }
+                Err(e) => {
+                    drop(_g);
+                    self.scan_cache_usage();
+                    return Err(format!("清空缓存失败：{}", e));
+                }
+            }
+            if let Some(e) = first_err {
                 drop(_g);
                 self.scan_cache_usage();
                 return Err(format!("清空缓存失败：{}", e));
@@ -768,92 +840,79 @@ impl CacheStore {
         let mut checked = 0i64;
         let mut bad = 0i64;
         let mut bad_bytes = 0i64;
-        let mut stack = vec![root];
 
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(p);
-                    continue;
+        walk_owned_cache_entries(&root, |p, md, is_temp| {
+            if is_temp {
+                if !read_only
+                    && md
+                        .modified()
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|e| e > Duration::from_secs(300))
+                    && fs::remove_file(&p).is_ok()
+                {
+                    bad_bytes += md.len() as i64;
                 }
-                let Ok(md) = ent.metadata() else {
-                    continue;
-                };
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if is_internal_cache_file(&name) {
-                    if !read_only
-                        && name.starts_with("tmp-")
-                        && md
-                            .modified()
-                            .ok()
-                            .and_then(|m| m.elapsed().ok())
-                            .is_some_and(|e| e > Duration::from_secs(300))
-                        && fs::remove_file(&p).is_ok()
+                return;
+            }
+
+            checked += 1;
+            let parsed = read_file_line_and_head(&p);
+            let mut corrupt = parsed.is_none();
+            if let Some((ref meta, _, body_size, ref head, hn, _)) = parsed {
+                if let Ok(u) = Url::parse(&meta.url) {
+                    if validate_asset_bytes(
+                        u.path(),
+                        &meta.header,
+                        &head[..hn],
+                        body_size <= hn as i64,
+                    )
+                    .is_err()
                     {
-                        bad_bytes += md.len() as i64;
-                    }
-                    continue;
-                }
-
-                checked += 1;
-                let parsed = read_file_line_and_head(&p);
-                let mut corrupt = parsed.is_none();
-                if let Some((ref meta, _, body_size, ref head, hn, _)) = parsed {
-                    if let Ok(u) = Url::parse(&meta.url) {
-                        if validate_asset_bytes(
-                            u.path(),
-                            &meta.header,
-                            &head[..hn],
-                            body_size <= hn as i64,
-                        )
-                        .is_err()
-                        {
-                            corrupt = true;
-                        }
-                    } else {
                         corrupt = true;
                     }
-                }
-                if corrupt {
-                    if read_only {
-                        bad += 1;
-                        bad_bytes += md.len() as i64;
-                    } else {
-                        let rm_ok = {
-                            let _g = self.usage_mu.lock().expect("usage_mu");
-                            fs::remove_file(&p).is_ok()
-                        };
-                        if rm_ok {
-                            self.meta_idx.write().expect("meta_idx").remove(&p);
-                            self.ram.delete(&p.to_string_lossy());
-                            self.meta_idx_dirty.store(true, Ordering::Relaxed);
-                            bad += 1;
-                            bad_bytes += md.len() as i64;
-                        }
-                    }
-                } else if !read_only {
-                    if let Some((meta, hdr_len, body_size, _, _, mod_time)) = parsed {
-                        self.meta_idx.write().expect("meta_idx").insert(
-                            p,
-                            CachedMeta {
-                                url: meta.url,
-                                header: meta.header,
-                                header_len: hdr_len as i64,
-                                body_size,
-                                mod_time,
-                                last_access: mod_time,
-                                loose_query: meta.loose_query,
-                            },
-                        );
-                        self.meta_idx_dirty.store(true, Ordering::Relaxed);
-                    }
+                } else {
+                    corrupt = true;
                 }
             }
-        }
+            if corrupt {
+                if read_only {
+                    bad += 1;
+                    bad_bytes += md.len() as i64;
+                } else {
+                    let rm_ok = {
+                        let _g = self.usage_mu.lock().expect("usage_mu");
+                        fs::remove_file(&p).is_ok()
+                    };
+                    if rm_ok {
+                        self.meta_idx.write().expect("meta_idx").remove(&p);
+                        self.ram.delete(&p.to_string_lossy());
+                        self.meta_idx_dirty.store(true, Ordering::Relaxed);
+                        bad += 1;
+                        bad_bytes += md.len() as i64;
+                        if let Some(parent) = p.parent() {
+                            let _ = fs::remove_dir(parent);
+                        }
+                    }
+                }
+            } else if !read_only {
+                if let Some((meta, hdr_len, body_size, _, _, mod_time)) = parsed {
+                    self.meta_idx.write().expect("meta_idx").insert(
+                        p,
+                        CachedMeta {
+                            url: meta.url,
+                            header: meta.header,
+                            header_len: hdr_len as i64,
+                            body_size,
+                            mod_time,
+                            last_access: mod_time,
+                            loose_query: meta.loose_query,
+                        },
+                    );
+                    self.meta_idx_dirty.store(true, Ordering::Relaxed);
+                }
+            }
+        });
         if !read_only {
             self.scan_cache_usage();
         }
@@ -868,49 +927,37 @@ impl CacheStore {
         let now = SystemTime::now();
         let mut removed = 0i64;
         let mut reclaimed = 0i64;
-        let mut stack = vec![root];
 
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(p);
-                    continue;
-                }
-                let Ok(md) = ent.metadata() else {
-                    continue;
+        walk_owned_cache_entries(&root, |p, md, is_temp| {
+            if is_temp {
+                return;
+            }
+            let mod_t = md.modified().unwrap_or(UNIX_EPOCH);
+            let last_used = self
+                .meta_idx
+                .read()
+                .expect("meta_idx")
+                .get(&p)
+                .map(|cm| cm.last_access.max(cm.mod_time))
+                .unwrap_or(mod_t);
+            let age = now.duration_since(last_used).unwrap_or(Duration::ZERO);
+            if age > max_age {
+                let rm_ok = {
+                    let _g = self.usage_mu.lock().expect("usage_mu");
+                    fs::remove_file(&p).is_ok()
                 };
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if is_internal_cache_file(&name) {
-                    continue;
-                }
-                let mod_t = md.modified().unwrap_or(UNIX_EPOCH);
-                let last_used = self
-                    .meta_idx
-                    .read()
-                    .expect("meta_idx")
-                    .get(&p)
-                    .map(|cm| cm.last_access.max(cm.mod_time))
-                    .unwrap_or(mod_t);
-                let age = now.duration_since(last_used).unwrap_or(Duration::ZERO);
-                if age > max_age {
-                    let rm_ok = {
-                        let _g = self.usage_mu.lock().expect("usage_mu");
-                        fs::remove_file(&p).is_ok()
-                    };
-                    if rm_ok {
-                        self.meta_idx.write().expect("meta_idx").remove(&p);
-                        self.ram.delete(&p.to_string_lossy());
-                        self.meta_idx_dirty.store(true, Ordering::Relaxed);
-                        removed += 1;
-                        reclaimed += md.len() as i64;
+                if rm_ok {
+                    self.meta_idx.write().expect("meta_idx").remove(&p);
+                    self.ram.delete(&p.to_string_lossy());
+                    self.meta_idx_dirty.store(true, Ordering::Relaxed);
+                    removed += 1;
+                    reclaimed += md.len() as i64;
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::remove_dir(parent);
                     }
                 }
             }
-        }
+        });
         self.scan_cache_usage();
         Ok((removed, reclaimed))
     }
@@ -932,33 +979,19 @@ impl CacheStore {
         let mut total_bytes = 0i64;
         let root = self.get_cache_root();
         if root.exists() {
-            let mut stack = vec![root];
-            while let Some(dir) = stack.pop() {
-                let Ok(rd) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                        stack.push(p);
-                        continue;
-                    }
-                    let Ok(md) = ent.metadata() else {
-                        continue;
-                    };
-                    let name = ent.file_name().to_string_lossy().into_owned();
-                    if is_internal_cache_file(&name) {
-                        continue;
-                    }
-                    let cat = self.category_for_file(&p, md.len() as i64, md.modified().unwrap_or(UNIX_EPOCH));
-                    if let Some(st) = stats.get_mut(cat) {
-                        st.files += 1;
-                        st.bytes += md.len() as i64;
-                    }
-                    total_files += 1;
-                    total_bytes += md.len() as i64;
+            walk_owned_cache_entries(&root, |p, md, is_temp| {
+                if is_temp {
+                    return;
                 }
-            }
+                let cat =
+                    self.category_for_file(&p, md.len() as i64, md.modified().unwrap_or(UNIX_EPOCH));
+                if let Some(st) = stats.get_mut(cat) {
+                    st.files += 1;
+                    st.bytes += md.len() as i64;
+                }
+                total_files += 1;
+                total_bytes += md.len() as i64;
+            });
         }
         let categories = CACHE_CATEGORIES
             .iter()
@@ -1007,42 +1040,31 @@ impl CacheStore {
         }
         let mut removed = 0i64;
         let mut reclaimed = 0i64;
-        let mut stack = vec![root];
 
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
+        walk_owned_cache_entries(&root, |p, md, is_temp| {
+            if is_temp {
+                return;
+            }
+            let cat =
+                self.category_for_file(&p, md.len() as i64, md.modified().unwrap_or(UNIX_EPOCH));
+            if cat != category {
+                return;
+            }
+            let rm_ok = {
+                let _g = self.usage_mu.lock().expect("usage_mu");
+                fs::remove_file(&p).is_ok()
             };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    stack.push(p);
-                    continue;
-                }
-                let Ok(md) = ent.metadata() else {
-                    continue;
-                };
-                let name = ent.file_name().to_string_lossy().into_owned();
-                if is_internal_cache_file(&name) {
-                    continue;
-                }
-                let cat = self.category_for_file(&p, md.len() as i64, md.modified().unwrap_or(UNIX_EPOCH));
-                if cat != category {
-                    continue;
-                }
-                let rm_ok = {
-                    let _g = self.usage_mu.lock().expect("usage_mu");
-                    fs::remove_file(&p).is_ok()
-                };
-                if rm_ok {
-                    self.meta_idx.write().expect("meta_idx").remove(&p);
-                    self.ram.delete(&p.to_string_lossy());
-                    self.meta_idx_dirty.store(true, Ordering::Relaxed);
-                    removed += 1;
-                    reclaimed += md.len() as i64;
+            if rm_ok {
+                self.meta_idx.write().expect("meta_idx").remove(&p);
+                self.ram.delete(&p.to_string_lossy());
+                self.meta_idx_dirty.store(true, Ordering::Relaxed);
+                removed += 1;
+                reclaimed += md.len() as i64;
+                if let Some(parent) = p.parent() {
+                    let _ = fs::remove_dir(parent);
                 }
             }
-        }
+        });
         self.scan_cache_usage();
         Ok((removed, reclaimed, label.to_string()))
     }
@@ -1079,5 +1101,69 @@ mod tests {
         assert_eq!(parse_single_byte_range("bytes=-10", 100), Ok((90, 99)));
         assert!(parse_single_byte_range("bytes=100-", 100).is_err());
         assert!(parse_single_byte_range("bytes=20-10", 100).is_err());
+    }
+
+    #[test]
+    fn test_cache_maintenance_preserves_non_cache_files() {
+        let dir = std::env::temp_dir().join(format!("gbf-dock-safe-maint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = CacheStore::new(dir.clone(), 1024 * 1024, 256 * 1024);
+
+        // User files at cache root, inside arbitrary subdir, AND even inside a 2-hex subdir
+        let user_root_doc = dir.join("important-notes.txt");
+        let user_nested_dir = dir.join("MyPhotos");
+        let user_nested_file = user_nested_dir.join("vacation.jpg");
+        let shard_user_file = dir.join("ab").join("user_photo.jpg");
+        let shard_user_tmp_like = dir.join("ab").join("tmp-readme.txt");
+        fs::create_dir_all(&user_nested_dir).unwrap();
+        fs::create_dir_all(dir.join("ab")).unwrap();
+        fs::write(&user_root_doc, b"keep root doc").unwrap();
+        fs::write(&user_nested_file, b"keep photo").unwrap();
+        fs::write(&shard_user_file, b"keep inside shard").unwrap();
+        fs::write(&shard_user_tmp_like, b"keep user tmp-named text").unwrap();
+
+        // One valid GBF cache entry (PNG in shard `ab`) and one corrupt owned cache entry
+        let valid_hash = format!("ab{}", "1".repeat(62));
+        let valid_path = dir.join("ab").join(&valid_hash);
+        let mut valid_buf = Vec::new();
+        valid_buf.extend_from_slice(
+            br#"{"url":"https://prd-game-a-granbluefantasy.akamaized.net/assets_en/img/sp/hero.png","header":{"Content-Type":["image/png"]}}"#,
+        );
+        valid_buf.push(b'\n');
+        valid_buf.extend_from_slice(b"\x89PNG\r\n\x1a\nOKDATA");
+        fs::write(&valid_path, valid_buf).unwrap();
+
+        let corrupt_hash = format!("cd{}", "2".repeat(62));
+        let corrupt_path = dir.join("cd").join(&corrupt_hash);
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, b"corrupt-payload-without-json-header").unwrap();
+
+        // scan_cache_usage only counts the 2 owned cache entries
+        let (files, _) = store.scan_cache_usage();
+        assert_eq!(files, 2);
+
+        // inspect_cache deletes ONLY the corrupt owned cache entry; user files stay untouched
+        let (checked, bad, _) = store.inspect_cache().unwrap();
+        assert_eq!(checked, 2);
+        assert_eq!(bad, 1);
+        assert!(!corrupt_path.exists());
+        assert!(valid_path.exists());
+        assert!(user_root_doc.exists());
+        assert!(user_nested_file.exists());
+        assert!(shard_user_file.exists());
+        assert!(shard_user_tmp_like.exists());
+
+        // clear_cache deletes valid owned cache entries & .meta_index.v1, preserves all user files
+        store.clear_cache().unwrap();
+        assert!(!valid_path.exists());
+        assert!(!dir.join(META_INDEX_FILE_NAME).exists());
+        assert!(user_root_doc.exists());
+        assert!(user_nested_file.exists());
+        assert!(shard_user_file.exists());
+        assert!(shard_user_tmp_like.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -23,7 +23,7 @@
 
 ## Quick Start
 
-1. Download `GBF-Dock-v1.2.1-windows-amd64.zip` from [Releases](https://github.com/LORdDuk/GBF-Dock/releases/latest) and extract it (single ~4.5 MB Rust binary, ~4.3 MB idle private RAM, zero runtime DLL dependencies).
+1. Download `GBF-Dock-v1.2.2-windows-amd64.zip` from [Releases](https://github.com/LORdDuk/GBF-Dock/releases/latest) and extract it (single ~4.5 MB Rust binary, ~4.3 MB idle private RAM, zero runtime DLL dependencies).
 2. Run **`GBF-Dock.exe`** (automatically steps to `8767/8768`+ if `8765` is occupied by local software), open **Network & Security**, install the Local CA certificate, confirm the Windows prompt, and **restart your browser completely**.
 3. Choose one mutually exclusive acceleration mode on the Dashboard:
    - **Option A · Isolated Browser Mode (Recommended, zero system-proxy changes)**: Open the **Browser** tab to pick any Chromium browser or `.lnk` game shortcut (preserves logins & extensions by default; one-time `--proxy-pac-url` clears automatically when closed). Switching to this mode automatically turns off system proxy takeover.

@@ -26,7 +26,7 @@ jobs:
           if (-not (Test-Path $exe)) { throw "Missing $exe" }
           $fv = (Get-Item $exe).VersionInfo.FileVersion
           Write-Host "Built $exe FileVersion=$fv"
-          if ($fv -ne "1.2.1") { throw "Unexpected FileVersion: '$fv'" }
+          if ($fv -ne "1.2.2") { throw "Unexpected FileVersion: '$fv'" }
 
   check-linux:
     runs-on: ubuntu-latest

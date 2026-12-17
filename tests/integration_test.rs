@@ -438,7 +438,7 @@ async fn test_admin_api_access_mode_and_csrf_and_activity() {
     assert_eq!(st_resp.status(), StatusCode::OK);
     let st_json: serde_json::Value =
         serde_json::from_slice(&st_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(st_json["version"], "1.2.1");
+    assert_eq!(st_json["version"], "1.2.2");
     assert_eq!(st_json["accessMode"], "isolated");
     assert_eq!(st_json["events"].as_array().unwrap().len(), 1);
     assert_eq!(st_json["events"][0]["kind"], "ram");
@@ -1079,6 +1079,137 @@ async fn test_full_6_dimension_health_check() {
     assert_eq!(keys, vec!["ports", "cert", "proxy", "upstream", "cdn", "cache"]);
     assert_eq!(items[4]["status"], "ok");
     assert_eq!(items[5]["status"], "warn");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_proxy_on_direct_mode_does_not_deadlock() {
+    let dir = temp_dir("proxy_on_direct");
+    let logs = Arc::new(LogRing::new(false));
+    let ln_data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = ln_data.local_addr().unwrap();
+    let ln_adm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adm_addr = ln_adm.local_addr().unwrap();
+
+    let p = ProxyState::new(
+        dir.clone(),
+        dir.join("certs"),
+        data_addr.to_string(),
+        Duration::from_secs(60),
+        Arc::clone(&logs),
+        Vec::new(),
+    )
+    .unwrap();
+    let app = AppState::new(Arc::clone(&p), Arc::clone(&logs), adm_addr.to_string());
+    // Set upstream mode to direct (p.get_upstream() is empty -> upstream_label() acquires cfg_mu)
+    let switch_msg = app.apply_upstream_config("direct", "").await.unwrap();
+    assert!(switch_msg.contains("直连回源"));
+
+    let app_c = Arc::clone(&app);
+    let res = tokio::time::timeout(Duration::from_secs(2), async move {
+        tokio::task::spawn_blocking(move || app_c.finish_proxy_enable())
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("finish_proxy_enable must not deadlock in direct mode")
+    .expect("finish_proxy_enable should succeed");
+
+    assert!(res.contains("直连回源"), "unexpected msg: {}", res);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_config_save_failure_reports_error_and_rolls_back_cache_dir() {
+    let dir = temp_dir("cfg_save_fail");
+    let logs = Arc::new(LogRing::new(false));
+    let ln_data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = ln_data.local_addr().unwrap();
+    let ln_adm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adm_addr = ln_adm.local_addr().unwrap();
+
+    let p = ProxyState::new(
+        dir.clone(),
+        dir.join("certs"),
+        data_addr.to_string(),
+        Duration::from_secs(60),
+        Arc::clone(&logs),
+        Vec::new(),
+    )
+    .unwrap();
+    let app = AppState::new(Arc::clone(&p), Arc::clone(&logs), adm_addr.to_string());
+    app.set_sys_override(|| SysState::default());
+
+    let app_srv = Arc::clone(&app);
+    tokio::spawn(async move {
+        while let Ok((stream, remote)) = ln_adm.accept().await {
+            let a = Arc::clone(&app_srv);
+            tokio::spawn(async move {
+                serve_admin_connection(a, stream, remote).await;
+            });
+        }
+    });
+
+    // Make dir/config.json a directory so writing/replacing config.json always fails
+    fs::create_dir_all(dir.join("config.json")).unwrap();
+    let custom_cache = dir.join("custom-cache-dir");
+    fs::create_dir_all(&custom_cache).unwrap();
+
+    let http_client: Client<_, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+
+    let req_cache = Request::builder()
+        .method("POST")
+        .uri(format!("http://{}/api/set-cache-dir", adm_addr))
+        .header(CSRF_HEADER_NAME, "1")
+        .body(Full::new(Bytes::from(
+            serde_json::json!({ "path": custom_cache.to_string_lossy() }).to_string(),
+        )))
+        .unwrap();
+    let resp_cache = http_client.request(req_cache).await.unwrap();
+    let cache_json: serde_json::Value =
+        serde_json::from_slice(&resp_cache.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        cache_json["error"].as_str().is_some_and(|e| e.contains("保存")),
+        "expected save error for set-cache-dir, got: {:?}",
+        cache_json
+    );
+    assert_eq!(
+        p.store.get_cache_root(),
+        dir.join("cache"),
+        "cache root must roll back on config save failure"
+    );
+
+    let req_mode = Request::builder()
+        .method("POST")
+        .uri(format!("http://{}/api/set-access-mode", adm_addr))
+        .header(CSRF_HEADER_NAME, "1")
+        .body(Full::new(Bytes::from(r#"{"mode":"system"}"#)))
+        .unwrap();
+    let resp_mode = http_client.request(req_mode).await.unwrap();
+    let mode_json: serde_json::Value =
+        serde_json::from_slice(&resp_mode.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        mode_json["error"].as_str().is_some_and(|e| e.contains("保存")),
+        "expected save error for set-access-mode, got: {:?}",
+        mode_json
+    );
+
+    let req_up = Request::builder()
+        .method("POST")
+        .uri(format!("http://{}/api/set-upstream", adm_addr))
+        .header(CSRF_HEADER_NAME, "1")
+        .body(Full::new(Bytes::from(r#"{"mode":"direct"}"#)))
+        .unwrap();
+    let resp_up = http_client.request(req_up).await.unwrap();
+    let up_json: serde_json::Value =
+        serde_json::from_slice(&resp_up.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        up_json["error"].as_str().is_some_and(|e| e.contains("保存")),
+        "expected save error for set-upstream, got: {:?}",
+        up_json
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

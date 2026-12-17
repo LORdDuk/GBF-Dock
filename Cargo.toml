@@ -1,6 +1,6 @@
 [package]
 name = "gbf-dock"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 license = "MIT"
 description = "Granblue Fantasy static asset local cache proxy"

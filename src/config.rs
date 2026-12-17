@@ -5,12 +5,12 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 pub const APP_NAME: &str = "GBF-Dock";
-pub const APP_VERSION: &str = "1.2.1";
-pub const PANEL_TITLE: &str = "GBF-Dock v1.2.1 控制面板";
+pub const APP_VERSION: &str = "1.2.2";
+pub const PANEL_TITLE: &str = "GBF-Dock v1.2.2 控制面板";
 pub const DEFAULT_UPSTREAM: &str = "http://127.0.0.1:7890";
 pub const CA_NAME: &str = "GBF-Dock Local CA";
 pub const LEGACY_CA_NAME: &str = "gbf-cache local CA";
@@ -475,6 +475,35 @@ pub fn is_same_or_nested_path(candidate: &Path, parent: &Path) -> bool {
     {
         c == p || c.starts_with(&p)
     }
+}
+
+pub fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty() && *d != Path::new("."))
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录 {} 失败：{}", parent.display(), e))?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = format!("{}.tmp.{}.{}", fname, std::process::id(), nanos);
+    let tmp_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    fs::write(&tmp_path, data).map_err(|e| format!("写入文件 {} 失败：{}", path.display(), e))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("替换文件 {} 失败：{}", path.display(), e));
+    }
+    Ok(())
 }
 
 pub fn is_lan_client_ipv4_match(host: &str, port: &str, admin_addr: &str, lan_ips: &[String]) -> bool {
